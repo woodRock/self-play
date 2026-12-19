@@ -102,155 +102,88 @@ Requires PyTorch 2.0+. Apple Silicon (MPS) and CUDA are supported.
 
 ## Quick start
 
-### 1. Prepare a dataset
+> The results above are from the original scripts. The code below is the
+> rewritten pipeline (one trainer for every method, deterministic evaluation on
+> the whole validation set); the results section will be replaced once the new
+> experiments finish.
+
+### 1. Prepare the data
 
 ```sh
-# Tiny Shakespeare (~1M chars, character-level, good for quick experiments)
-python data/shakespeare_char/prepare.py
-
-# BabyLM 10M (BPE, child-directed English, recommended)
-python data/babylm/prepare.py
-
-# OpenWebText (~9B tokens, BPE, requires significant disk space and time)
-python data/openwebtext/prepare.py
+python data/babylm/prepare.py --size 10M     # writes data/babylm_10M/
+python data/babylm/prepare.py --size 100M    # writes data/babylm_100M/ (scaling experiment)
 ```
 
-### 2. Run the full experiment
+### 2. Train one model
 
-The easiest way to train both models and compare them is:
+`train.py` runs every method. The same `--seed` gives the same initial weights
+and the same training batches whatever the method, so runs are paired by seed.
 
 ```sh
-python run_experiment.py
+python train.py config/medium.py --method=baseline --seed=1 --out_dir=outputs/bl
+python train.py config/medium.py --method=selfplay --seed=1 --out_dir=outputs/sp
 ```
 
-This submits both training jobs via the GPU task spooler, waits for them to finish,
-plots loss curves to `loss_curves.png`, runs `eval.py`, and prints a winner verdict.
+At the end of training the model is scored on the whole validation set and
+`result.json` is written to `out_dir`. On a Mac add `--device=mps --compile=False --dtype=float32`.
+
+### 3. Run an experiment on the GPU servers
 
 ```sh
-python run_experiment.py --resume     # continue from existing checkpoints
-python run_experiment.py --eval_only  # skip training, just plot and evaluate
+python run_experiment.py mechanism --dry_run   # print the runs
+python run_experiment.py mechanism             # submit them with `task submit`
+task fetch results/v2                          # copy finished results back
+python analyze.py mechanism                    # paired statistics against the baseline
+python analyze.py mechanism --ref shuffled --arms selfplay
 ```
 
-### 3. Train manually
+Experiments and arms are defined at the top of `run_experiment.py`:
 
-Each dataset has a paired baseline and self-play config.
+| Experiment | Question | Data | Scales |
+|---|---|---|---|
+| `mechanism` | Does the opponent signal do anything? | BabyLM 10M | medium |
+| `scaling` | Does any effect hold as the model grows? | BabyLM 100M | small, medium, large, xl |
+| `smoke` | Does every arm run? (300 iterations) | BabyLM 10M | medium |
 
-**BabyLM (BPE, recommended):**
-```sh
-python train.py config/train_babylm.py
-python train_selfplay.py config/train_selfplay_babylm.py
-```
-
-**Tiny Shakespeare (character-level, fast iteration):**
-```sh
-python train.py config/train_shakespeare_char.py --device=mps --compile=False
-python train_selfplay.py config/train_selfplay_shakespeare_char.py --device=mps --compile=False
-```
-
-### 4. Sample
-
-```sh
-python sample.py --out_dir=out-babylm --start="Once upon a time"
-python sample.py --out_dir=out-babylm-selfplay --start="Once upon a time"
-```
-
-### 5. Evaluate
-
-```sh
-python eval.py \
-    --baseline_dir=out-babylm \
-    --selfplay_dir=out-babylm-selfplay \
-    --device=cuda
-```
-
-This reports:
-
-- **Val loss and perplexity** side by side
-- **Top-1 token accuracy** overall
-- **Common vs rare token accuracy** — the key test of the self-play hypothesis.
-  Common tokens are those covering 80% of training data by frequency.
-  Self-play should specifically improve accuracy on rare tokens.
-- **Side-by-side generation** from the same seed and prompt
-
-The self-play model typically descends more slowly in early iterations — this is expected,
-as it spends gradient budget on harder positions rather than easy wins.
-
-### Eval flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--baseline_dir` | `out-babylm` | Baseline checkpoint directory |
-| `--selfplay_dir` | `out-babylm-selfplay` | Self-play checkpoint directory |
-| `--device` | `cpu` | Device for inference (`cuda` recommended) |
-| `--eval_iters` | `200` | Validation batches to average over |
-| `--prompt` | `\n` | Seed text for generation comparison |
-| `--max_new_tokens` | `400` | Tokens to generate |
-| `--temperature` | `0.8` | Sampling temperature |
-| `--seed` | `1337` | RNG seed (same for both models) |
-| `--common_threshold` | `0.8` | Cumulative frequency defining "common" tokens |
+| Arm | What it is |
+|---|---|
+| `baseline` | standard cross-entropy |
+| `selfplay` | the paper's method: snapshot opponent every 50 iterations, lambda 0.5 |
+| `shuffled` | `selfplay` with the weights permuted across positions (control) |
+| `clean` | `selfplay` with the gap measured with dropout off for both models |
+| `strong` | `clean` with a standardised gap, tau 0.5 and lambda 1 (larger dose) |
+| `strong_shuffled` | `strong` with permuted weights (control) |
+| `token` | `strong` with the gap averaged per vocabulary id over time |
+| `focal` | weights from the current loss alone, no opponent |
+| `baseline_long` | baseline for 25,000 iterations (compute-matched) |
 
 ## Config reference
 
-All hyperparameters can be overridden from the command line with `--key=value`.
+Defaults live at the top of `train.py`; `config/<scale>.py` sets only the model
+size and batch split. Any key can be overridden with `--key=value`.
 
-| Parameter | BabyLM default | Description |
+| Key | Default | Meaning |
 |---|---|---|
-| `device` | `cuda` | `cuda`, `mps`, or `cpu` |
-| `compile` | `True` | `torch.compile` — set `False` on MPS |
-| `max_iters` | `20000` | Training iterations |
-| `batch_size` | `16` | Sequences per batch |
-| `block_size` | `128` | Context length in tokens |
-| `n_layer` | `6` | Transformer layers |
-| `n_head` | `6` | Attention heads |
-| `n_embd` | `384` | Embedding dimension (~30M parameters) |
-| `learning_rate` | `3e-4` | Peak learning rate |
-| `dropout` | `0.1` | Dropout rate |
-| `eval_interval` | `250` | Iterations between val loss checks |
-| `always_save_checkpoint` | `True` | Save checkpoint at every eval |
-
-**Self-play only:**
-
-| Parameter | Default | Description |
-|---|---|---|
-| `opponent_update_interval` | `50` | How often to sync opponent to current weights |
-| `selfplay_lambda` | `0.5` | Blend of standard vs weighted loss |
+| `method` | `baseline` | `baseline`, `selfplay` or `focal` |
+| `selfplay_lambda` | 0.5 | blend between uniform weights (0) and the method's weights (1) |
+| `opponent` | `snapshot` | `snapshot` (copied every `opponent_update_interval`) or `ema` (`ema_decay`) |
+| `clean_gap` | False | measure the current model with dropout off (one extra forward pass) |
+| `gap_level` | `position` | `position`, or `token` for a running mean per vocabulary id |
+| `gap_standardize` | False | z-score the gap within the batch before the sigmoid |
+| `selfplay_tau` | 1.0 | sigmoid temperature |
+| `selfplay_sign` | 1.0 | `1.0` upweights where the current model is behind, `-1.0` where it is ahead |
+| `shuffle_weights` | False | permute the weights across positions (control) |
 
 ## File structure
 
 ```
-train.py                              # baseline training loop
-train_selfplay.py                     # self-play training loop
-eval.py                               # compare baseline vs self-play
-run_experiment.py                     # end-to-end: train → plot → eval
-sample.py                             # generate text from a checkpoint
-model.py                              # GPT architecture
-configurator.py                       # CLI argument parsing
-requirements.txt
-
-config/
-  train_babylm.py                     # baseline on BabyLM (BPE)
-  train_selfplay_babylm.py            # self-play on BabyLM (BPE)
-  train_shakespeare_char.py           # baseline on Tiny Shakespeare (char)
-  train_selfplay_shakespeare_char.py  # self-play on Tiny Shakespeare (char)
-
-data/
-  babylm/prepare.py                   # downloads BabyLM 10M from HuggingFace
-  shakespeare_char/prepare.py         # downloads Tiny Shakespeare
-  openwebtext/prepare.py              # downloads OpenWebText
+train.py              trainer for every method
+eval.py               deterministic evaluation on the whole validation set
+run_experiment.py     submits scale x arm x seed grids to the GPU servers
+analyze.py            paired statistics from results/v2/
+diagnose_weights.py   decomposes the original method's weights into dropout, precision and drift
+model.py              GPT model (unchanged from nanoGPT)
+sample.py             sample from a saved checkpoint (train with --save_checkpoint=True)
+config/               small.py, medium.py, large.py, xl.py
+data/babylm/          prepare.py
 ```
-
-## Datasets
-
-| Dataset | Tokenisation | Size | Notes |
-|---|---|---|---|
-| `shakespeare_char` | character | ~1M chars | Fast iteration, overfits quickly |
-| `babylm` | BPE (GPT-2) | ~10M tokens | Child-directed English, recommended |
-| `openwebtext` | BPE (GPT-2) | ~9B tokens | Web-scale, requires a GPU cluster |
-
-## Hardware notes
-
-Tested on Apple M2 MacBook Air (MPS) and a multi-GPU cluster (CUDA).
-Pass `--compile=False --device=mps` on Apple Silicon — `torch.compile` is unreliable on MPS.
-
-On the GPU cluster, 20,000 iterations of BabyLM training takes ~20 minutes per model.
-The self-play loop runs two forward passes per step (~1.5× slower than baseline).

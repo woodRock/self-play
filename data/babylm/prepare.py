@@ -1,64 +1,60 @@
 """
-Prepare the BabyLM dataset for BPE language modeling.
+Prepare BabyLM for GPT-2 BPE language modelling.
 
-Downloads BabyLM 10M from HuggingFace (nilq/babylm-10M), tokenises with the
-GPT-2 BPE encoder (tiktoken), and writes train.bin / val.bin in the same
-uint16 format used by openwebtext — so train.py works unchanged.
+Downloads BabyLM (10M or 100M words) from HuggingFace, tokenises with tiktoken's
+GPT-2 encoder and writes data/babylm_<size>/{train,val}.bin as uint16, the
+format train.py reads.  Each line of text is followed by the end-of-text token.
 
-Each document is encoded and followed by the end-of-text token (50256) to
-mark document boundaries.  A minimal meta.pkl is written containing only the
-vocab_size so train.py picks it up automatically.
+Validation set: the official validation split is much larger than we need and
+is a concatenation of sub-corpora (child-directed speech, subtitles, ...).
+Taking its first N tokens would cover only the first sub-corpus, so instead we
+take --val_chunks contiguous chunks spaced evenly across the whole split, for
+--val_tokens tokens in total.
 
 Usage:
-    python data/babylm/prepare.py
-
-Requires: pip install datasets tiktoken
+    python data/babylm/prepare.py --size 10M
+    python data/babylm/prepare.py --size 100M
 """
 
 import os
-import pickle
+import argparse
+
 import numpy as np
 import tiktoken
 from datasets import load_dataset
 
-enc = tiktoken.get_encoding("gpt2")
+p = argparse.ArgumentParser()
+p.add_argument('--size', choices=['10M', '100M'], default='10M')
+p.add_argument('--val_tokens', type=int, default=1_440_000)
+p.add_argument('--val_chunks', type=int, default=20)
+args = p.parse_args()
 
-print("Loading BabyLM 10M from HuggingFace (nilq/babylm-10M)...")
-ds = load_dataset("nilq/babylm-10M")
-print(f"Available splits: {list(ds.keys())}")
-
-
-def tokenise(dataset_split):
-    all_ids = []
-    for ex in dataset_split:
-        text = ex.get("text", "")
-        if text:
-            ids = enc.encode_ordinary(text)
-            ids.append(enc.eot_token)   # document boundary
-            all_ids.extend(ids)
-    return np.array(all_ids, dtype=np.uint16)
+enc = tiktoken.get_encoding('gpt2')
+ds = load_dataset(f'nilq/babylm-{args.size}')
+print(f"splits: { {k: len(v) for k, v in ds.items()} }")
 
 
-print("Tokenising train split...")
-train_ids = tokenise(ds["train"])
+def tokenise(split):
+    ids = []
+    for batch in split.iter(batch_size=10_000):
+        texts = [t for t in batch['text'] if t]
+        for line in enc.encode_ordinary_batch(texts):
+            ids.extend(line)
+            ids.append(enc.eot_token)
+    return np.array(ids, dtype=np.uint16)
 
-val_split = "validation" if "validation" in ds else "test"
-print(f"Tokenising {val_split} split (capping at 10% of train)...")
-val_ids_full = tokenise(ds[val_split])
-val_ids = val_ids_full[: max(len(train_ids) // 10, 100_000)]
 
-print(f"train tokens : {len(train_ids):,}")
-print(f"val   tokens : {len(val_ids):,}")
-print(f"vocab size   : {enc.max_token_value + 1}  (GPT-2 BPE)")
+train_ids = tokenise(ds['train'])
+val_full = tokenise(ds['validation'])
 
-out_dir = os.path.dirname(__file__)
-train_ids.tofile(os.path.join(out_dir, "train.bin"))
-val_ids.tofile(os.path.join(out_dir, "val.bin"))
+chunk = args.val_tokens // args.val_chunks
+starts = np.linspace(0, len(val_full) - chunk, args.val_chunks).astype(np.int64)
+val_ids = np.concatenate([val_full[s:s + chunk] for s in starts])
 
-# minimal meta — no stoi/itos, train.py defaults to 50304 if vocab_size absent,
-# but being explicit avoids any ambiguity
-meta = {"vocab_size": 50304}
-with open(os.path.join(out_dir, "meta.pkl"), "wb") as f:
-    pickle.dump(meta, f)
-
-print(f"Saved train.bin, val.bin, meta.pkl to {out_dir}")
+out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f'babylm_{args.size}')
+os.makedirs(out_dir, exist_ok=True)
+train_ids.tofile(os.path.join(out_dir, 'train.bin'))
+val_ids.tofile(os.path.join(out_dir, 'val.bin'))
+print(f"train tokens: {len(train_ids):,}")
+print(f"val tokens  : {len(val_ids):,}  ({args.val_chunks} chunks of {chunk:,} from {len(val_full):,})")
+print(f"wrote {out_dir}")

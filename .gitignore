@@ -17,4 +17,6 @@ data/blimp/eval_pairs.jsonl
 
 # Experiment outputs (checkpoints, logs, results)
 outputs/
-results/
+results/*
+# ...except the per-run result manifests of the current experiments (small JSON files)
+!results/v2/
